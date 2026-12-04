@@ -38,3 +38,8 @@ pub fn page_server(content: &str) -> Option<String> {
 pub fn control(search: &str) -> bool {
     search.strip_prefix('?').unwrap_or(search).split('&').any(|entry| entry.split('=').next() == Some("control"))
 }
+
+/// File identifiers accepted by the team list, without URL or invite-link delimiters.
+pub fn valid_file(file: &str) -> bool {
+    (1..=64).contains(&file.len()) && file.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
