@@ -68,6 +68,7 @@ pub fn start() {
                     if let Some(server) = page_meta("figcraft-server").as_deref().and_then(crate::query::page_server) {
                         session.prefs.publish_server = server;
                     }
+                    let boot_server = session.prefs.publish_server.clone();
                     crate::kept::restore_name(&mut session, local_storage().and_then(|s| s.get_item(NAME_KEY).ok().flatten()));
                     let recovered = restore_unsaved(&mut session);
                     // Live sessions: the browser joins sessions and publishes files to servers;
@@ -91,6 +92,10 @@ pub fn start() {
                     if let Some(link) = crate::query::join_link(&hash) {
                         let link = js_sys::decode_uri_component(link).ok().and_then(|s| s.as_string()).unwrap_or_else(|| link.to_string());
                         figcraft_ui_egui::live::open_invite(&mut fig, &link);
+                    } else if let Some(file) = query_param("file").filter(|f| crate::query::valid_file(f)) {
+                        if !boot_server.trim().is_empty() {
+                            figcraft_ui_egui::online::open_team_file(&mut fig, &boot_server, &file);
+                        }
                     }
                     // `?control`: `window.figcraft`, the page's control channel (crate::api), opt-in.
                     if crate::query::control(&query()) {
@@ -103,7 +108,16 @@ pub fn start() {
                     if let Some(bridge) = &app_bridge {
                         bridge.listen(opens.clone(), cc.egui_ctx.clone());
                     }
-                    Ok(Box::new(WebShell { fig, host: app_bridge, opens }))
+                    Ok(Box::new(WebShell {
+                        fig,
+                        host: app_bridge,
+                        opens,
+                        boot_server,
+                        team_files: Default::default(),
+                        catalog_server: None,
+                        addressed: false,
+                        last_target: None,
+                    }))
                 }),
             )
             .await;
@@ -183,6 +197,82 @@ struct WebShell {
     host: Option<crate::host::Bridge>,
     /// Files the host sent, waiting to join the app's own open queue.
     opens: crate::host::OpenQueue,
+    /// The server a fresh load of this page will use for a file address.
+    boot_server: String,
+    /// Candidate file and whether an owner open needs confirmation from the team list.
+    team_files: std::collections::BTreeMap<u64, (String, bool)>,
+    /// Cache server comparison until the catalog's server changes.
+    catalog_server: Option<(String, bool)>,
+    /// This page has successfully written its own file parameter.
+    addressed: bool,
+    /// Last handled file and fragment; don't parse the address on every frame.
+    last_target: Option<(Option<String>, String)>,
+}
+
+impl WebShell {
+    fn follow_online_file(&mut self) {
+        if let Some((id, server, file, owner)) = self.fig.ui.online.browser_join.take() {
+            if crate::query::valid_file(&file) && figcraft_engine::online::same_server(&server, &self.boot_server) {
+                self.team_files.insert(id, (file, owner));
+            } else {
+                self.team_files.remove(&id);
+            }
+        }
+        self.team_files.retain(|id, _| self.fig.session.live.get(*id).is_some());
+        let team = self.fig.session.live.team.as_ref();
+        if let Some(team) = team
+            && self.catalog_server.as_ref().is_none_or(|(server, _)| server != &team.server)
+        {
+            self.catalog_server = Some((team.server.clone(), figcraft_engine::online::same_server(&team.server, &self.boot_server)));
+        }
+        let live = self.fig.session.live();
+        let file = self
+            .team_files
+            .get(&live.id)
+            .filter(|(file, owner)| {
+                live.syncing()
+                    && (!*owner
+                        || (self.catalog_server.as_ref().is_some_and(|(_, same)| *same)
+                            && figcraft_ui_egui::online::team_lists_file(team.map(|t| &t.list), file)))
+            })
+            .map(|(file, _)| file.as_str());
+        if file.is_none() && !self.addressed {
+            return;
+        }
+        let Some(window) = web_sys::window() else { return };
+        let location = window.location();
+        let hash = location.hash().unwrap_or_default();
+        if self.last_target.as_ref().is_some_and(|(last, previous_hash)| last.as_deref() == file && previous_hash == &hash) {
+            return;
+        }
+        // A legacy invitation owns the fragment and must keep its startup precedence.
+        if crate::query::join_link(&hash).is_some() {
+            self.last_target = Some((file.map(str::to_string), hash));
+            return;
+        }
+        let Ok(href) = location.href() else { return };
+        let Ok(url) = web_sys::Url::new(&href) else { return };
+        let params = url.search_params();
+        if let Some(file) = file {
+            if params.get("file").as_deref() == Some(file) {
+                self.addressed = true;
+                self.last_target = Some((Some(file.to_string()), hash));
+                return;
+            }
+            params.set("file", file);
+        } else if self.addressed {
+            params.delete("file");
+        } else {
+            return;
+        }
+        if let Ok(history) = window.history()
+            && let Ok(state) = history.state()
+            && history.replace_state_with_url(&state, "", Some(&url.href())).is_ok()
+        {
+            self.addressed = file.is_some();
+            self.last_target = Some((file.map(str::to_string), hash));
+        }
+    }
 }
 
 impl eframe::App for WebShell {
@@ -208,6 +298,7 @@ impl eframe::App for WebShell {
             });
         }
         figcraft_ui_egui::windows::guard(&mut self.fig, ctx, |fig| fig.background_tick(ctx));
+        self.follow_online_file();
         // The host hears when unsaved changes appear or go away (crate::host).
         if let Some(bridge) = &self.host {
             bridge.set_dirty(self.fig.session.docs.iter().any(|d| d.is_dirty()));

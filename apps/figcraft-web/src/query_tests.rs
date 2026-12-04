@@ -82,3 +82,12 @@ fn a_page_rejects_server_delimiters_that_endpoint_parsing_would_strip() {
         assert_eq!(page_server(&server), None, "{server:?} must not replace the default server");
     }
 }
+
+#[test]
+fn file_ids_cannot_carry_url_or_link_syntax() {
+    use crate::query::valid_file;
+    assert!(valid_file("abc-123_X"));
+    for id in ["", "../file", "file&team=1", "https://example.test", "a b", &"x".repeat(65)] {
+        assert!(!valid_file(id), "{id:?}");
+    }
+}
